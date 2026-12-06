@@ -269,6 +269,11 @@ async fn deploy(c: &Common) -> Result<()> {
     Ok(())
 }
 
+/// How often the relay re-announces its inboxes. Its node's copy can go stale (a
+/// subscription that lapsed silently on prod, 2026-12-06): reconnecting and re-PUTting
+/// the inbox picks the network's reports up again.
+const REFRESH: Duration = Duration::from_secs(600);
+
 struct Relay {
     key: RelayKey,
     /// Each source with its inbox.
@@ -316,6 +321,16 @@ impl Relay {
                 Forward::Later
             }
         }
+    }
+
+    /// PUT every inbox again with the node's current state (a merge: nothing is lost).
+    async fn refresh(&self, api: &mut WebApi) -> Result<()> {
+        let vk = self.key.signing.verifying_key();
+        for (source, key) in &self.sources {
+            let state = get_inbox(api, key).await?;
+            put(api, inbox::CONTRACT_WASM, inbox::params(&vk, &source.name), state.encode()).await?;
+        }
+        Ok(())
     }
 
     /// Reads every source's inbox, forwards and acks. Returns how many were handled.
@@ -407,10 +422,20 @@ async fn run(c: &Common, interval: u64) -> Result<()> {
         last_seq: 0,
     };
     let mut api = None;
+    let mut refreshed = tokio::time::Instant::now();
     loop {
+        if refreshed.elapsed() >= REFRESH {
+            // A new connection subscribes anew.
+            api = None;
+        }
         let result = async {
             if api.is_none() {
-                api = Some(connect(&c.node).await?);
+                let mut fresh = connect(&c.node).await?;
+                if refreshed.elapsed() >= REFRESH {
+                    relay.refresh(&mut fresh).await?;
+                    refreshed = tokio::time::Instant::now();
+                }
+                api = Some(fresh);
             }
             relay.round(api.as_mut().expect("connected")).await
         }

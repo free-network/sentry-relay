@@ -54,6 +54,8 @@ struct State {
 thread_local! {
     static ON: Cell<bool> = const { Cell::new(false) };
     static SENT: Cell<u32> = const { Cell::new(0) };
+    /// A panic was reported: wasm has aborted, and whatever fails after it is noise.
+    static DEAD: Cell<bool> = const { Cell::new(false) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
@@ -174,10 +176,13 @@ pub fn install<N: Node + 'static>(address: Address, node: Rc<N>, options: Option
 /// Report `e` (also for errors the app handles itself), if installed and enabled.
 /// Synchronous: safe in a panic hook.
 pub fn report(e: Exception) {
-    if !ON.get() || SENT.get() >= STATE.with_borrow(|s| s.as_ref().map_or(0, |s| s.options.max_reports)) {
+    if !ON.get() || DEAD.get() || SENT.get() >= STATE.with_borrow(|s| s.as_ref().map_or(0, |s| s.options.max_reports)) {
         return;
     }
     SENT.set(SENT.get() + 1);
+    if e.level == "fatal" {
+        DEAD.set(true);
+    }
     let Some(event) = STATE.with_borrow(|s| {
         s.as_ref().map(|s| {
             exception_event(&s.options.app, &e, js_sys::Date::now() / 1000.0, build_id().as_deref())

@@ -90,7 +90,14 @@ pub fn exception_event(app: &App, e: &Exception, timestamp: f64, build_id: Optio
         (Some(file), Some(id)) => json!({ "images": [wasm_image(id, &file)] }),
         _ => Value::Null,
     };
+    // A panic's frames start in the same panic machinery whatever panicked, so Sentry's
+    // default grouping would put every panic into one issue; group by where it happened.
+    let fingerprint = match &e.location {
+        Some((file, line)) => json!([e.kind, file, line.to_string()]),
+        None => json!(["{{ default }}"]),
+    };
     json!({
+        "fingerprint": fingerprint,
         "level": e.level,
         "platform": "native",
         "timestamp": timestamp,
@@ -150,6 +157,7 @@ mod tests {
             location: Some(("src/x.rs".into(), 3)),
         };
         let ev = exception_event(&app, &e, 1.5, Some("ab"));
+        assert_eq!(ev["fingerprint"], json!(["panic", "src/x.rs", "3"]));
         assert_eq!(ev["debug_meta"]["images"][0]["code_file"], "http://n/a.wasm");
         assert_eq!(ev["exception"]["values"][0]["stacktrace"]["frames"][0]["instruction_addr"], "0x2");
         let e = Exception { stack: String::new(), ..e };
