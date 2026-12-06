@@ -79,27 +79,69 @@ honest one arrives (the resolver starts without a floor).
 
 ## Reporting from an app
 
-Depend on the library (no daemon features; it builds for `wasm32-unknown-unknown`
-and pulls in getrandom's `wasm_js` backend there):
+In a browser app (wasm), feature `browser` does everything: it captures panics,
+uncaught errors and unhandled rejections, builds Sentry events (wasm frames included),
+seals them and pushes them into the inbox through your app's node connection.
 
 ```toml
-sentry-relay = { git = "https://github.com/free-network/sentry-relay" }
+sentry-relay = { git = "https://github.com/free-network/sentry-relay", features = ["browser"] }
 ```
 
 ```rust
-let address = sentry_relay::Address::parse(ADDRESS)?;        // build-time constant
-// GET address.pointer_id() from the node, then:
-let inbox = address.inbox_key(&pointer_state)?;
-let envelope = sentry_relay::event_envelope(serde_json::json!({
-    "level": "error", "platform": "native", "release": "my-app@1.0",
-    "exception": { "values": [{ "type": "panic", "value": "…" }] },
-}));
-// UPDATE `inbox` with this delta:
-let delta = address.push(&envelope)?;
+use sentry_relay::browser::{self, Node, Options};
+use sentry_relay::event::App;
+
+struct MyNode(/* your WebApi wrapper */);
+impl Node for MyNode {
+    async fn get_state(&self, id: ContractInstanceId) -> Result<Vec<u8>, String> { /* GET */ }
+    async fn update(&self, key: ContractKey, delta: Vec<u8>) -> Result<(), String> { /* UPDATE */ }
+}
+
+let address = sentry_relay::Address::parse(ADDRESS)?;         // build-time constant
+browser::install(address, Rc::new(MyNode(..)), Options {
+    app: App { release: "my-app@1.0".into(), environment: "production".into() },
+    max_reports: 10,
+});
+browser::set_enabled(user_opted_in);                          // nothing is sent while off
 ```
 
-Any Sentry envelope works; [`event_envelope`] builds one with a single event.
-Ask users before sending reports: the relay operator reads them.
+Install after any framework that sets a panic hook has started. Errors your app handles
+itself are not seen; send those with `browser::report(Exception { .. })`. Ask users
+before sending reports: the relay operator reads them.
+
+Without the feature (any target), the pieces are there to do it yourself:
+`event::exception_event` builds an event from an `Error.stack`,
+`event_envelope` wraps it, `Address::push` seals it into an inbox delta, and
+`Address::inbox_key` finds the inbox from the pointer at `Address::pointer_id`.
+
+## Readable wasm frames
+
+Wasm frames are sent as code offsets in your wasm; Sentry turns them into function,
+file and line when it has the wasm's DWARF. Build with DWARF, then before publishing
+run `scripts/wasm-debug-files.sh DIR` (in the flake package:
+`sentry-wasm-debug-files`) on the built files: per wasm it adds a build id, splits
+the DWARF into a companion file (uploaded to Sentry with the `sentry` CLI) and leaves
+the stripped wasm, function names kept. `browser` reads the build id and sends it
+with every event.
+
+```sh
+SENTRY_ORG=my-org SENTRY_PROJECT=my-app-frontend sentry-wasm-debug-files dist/
+```
+
+With freenet-shared's `deploy-tool`:
+
+```toml
+[app]
+type = "dioxus"
+package-id = "my-ui"
+debug-symbols = true
+
+[build]
+post-build = ["env", "SENTRY_ORG=my-org", "SENTRY_PROJECT=my-app-frontend", "sentry-wasm-debug-files"]
+```
+
+(binaryen cannot process Rust's DWARF, so dx then ships the wasm without wasm-opt;
+after stripping it is about as large as the optimized build, compressed.)
 
 ## Building the inbox wasm
 

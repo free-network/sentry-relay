@@ -30,6 +30,8 @@
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "sentry-relay" "--features" "relay" ];
           cargoTestFlags = [ "--workspace" "--features" "sentry-relay/relay" ];
+          # The deploy step for symbolicated wasm frames (README "Readable wasm frames").
+          postInstall = "install -Dm755 scripts/wasm-debug-files.sh $out/bin/sentry-wasm-debug-files";
           meta.mainProgram = "sentry-relay";
         };
       in

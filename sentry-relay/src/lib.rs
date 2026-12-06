@@ -20,6 +20,12 @@
 //!
 //! Client side, per report: [`event_envelope`] → [`Address::push`] → an UPDATE of
 //! the [`Address::inbox_key`] resolved from the pointer at [`Address::pointer_id`].
+//! In a browser app, feature `browser` does all of it: `browser::install` captures
+//! panics and uncaught errors, builds the events ([`event`]) and delivers them.
+
+pub mod event;
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub mod browser;
 
 use ed25519_dalek::VerifyingKey;
 use freenet_migrate::driver::Step;

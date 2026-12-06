@@ -31,9 +31,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = tr
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Browser randomness for the ephemeral KEM keys and event ids.
 getrandom = { version = "0.4", features = ["wasm_js"] }
+# Feature `browser`: capture and deliver error reports from a web app.
+wasm-bindgen = { version = "0.2.118", optional = true }
+wasm-bindgen-futures = { version = "0.4.68", optional = true }
+js-sys = { version = "0.3.95", optional = true }
+web-sys = { version = "0.3.95", features = ["console", "ErrorEvent", "EventTarget", "PromiseRejectionEvent", "Window"], optional = true }
 
 [features]
 default = []
+browser = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:web-sys"]
 relay = ["dep:anyhow", "dep:clap", "dep:reqwest", "dep:tokio", "dep:tokio-tungstenite", "dep:tracing", "dep:tracing-subscriber", "freenet-stdlib/net"]
 
 [[bin]]

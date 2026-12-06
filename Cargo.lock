@@ -1908,6 +1908,7 @@ dependencies = [
  "freenet-stdlib",
  "getrandom 0.4.3",
  "hpke",
+ "js-sys",
  "reqwest",
  "sentry-relay-inbox",
  "serde_bytes",
@@ -1916,6 +1917,9 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]
