@@ -76,6 +76,8 @@ enum Command {
         node: String,
         source: String,
     },
+    /// Show each source's inbox: pending reports and kept acks.
+    Status(Common),
     /// Forward reports from every source's inbox to its DSN, and ack them.
     Run {
         #[command(flatten)]
@@ -205,6 +207,46 @@ async fn test(key: &Path, node: &str, source: &str) -> Result<()> {
     })
     .await?;
     println!("pushed \"{message}\" to {id}");
+    Ok(())
+}
+
+async fn get_inbox(api: &mut WebApi, key: &ContractKey) -> Result<Inbox> {
+    let id = *key.id();
+    let req = ClientRequest::ContractOp(ContractRequest::Get {
+        key: id,
+        return_contract_code: false,
+        subscribe: false,
+        blocking_subscribe: false,
+    });
+    let state = call(api, &format!("GET {id}"), req, |r| match r {
+        HostResponse::ContractResponse(ContractResponse::GetResponse { key, state, .. }) if *key.id() == id => {
+            Some(Ok(state.to_vec()))
+        }
+        HostResponse::ContractResponse(ContractResponse::NotFound { instance_id }) if instance_id == id => {
+            Some(Err(anyhow!("inbox {id} not found; run `sentry-relay deploy`")))
+        }
+        _ => None,
+    })
+    .await??;
+    Inbox::decode(&state).map_err(|e| anyhow!("inbox state: {e}"))
+}
+
+async fn status(c: &Common) -> Result<()> {
+    let vk = read_key(&c.key)?.signing.verifying_key();
+    let mut api = connect(&c.node).await?;
+    for s in &c.sources {
+        let key = inbox::contract_key(&vk, &s.name, &inbox::code_hash());
+        let inbox = get_inbox(&mut api, &key).await?;
+        let sizes: Vec<usize> = inbox.reports.iter().map(|r| r.len()).collect();
+        println!(
+            "{}: inbox {}, {} pending {:?}, acks {:?}",
+            s.name,
+            key.id(),
+            sizes.len(),
+            sizes,
+            inbox.acks.iter().map(|a| a.seq).collect::<Vec<_>>()
+        );
+    }
     Ok(())
 }
 
@@ -407,6 +449,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Deploy(c) => deploy(&c).await,
+        Command::Status(c) => status(&c).await,
         Command::Test { key, node, source } => test(&key, &node, &source).await,
         Command::Run { common, interval } => run(&common, interval).await,
     }

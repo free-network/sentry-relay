@@ -68,10 +68,13 @@ honest one arrives (the resolver starts without a floor).
 
    The service deploys on every start (idempotent) and then runs.
 
-4. Check a source end to end: `sentry-relay test my-app` pushes a test event the
+4. `sentry-relay status` shows each source's inbox as your node sees it: pending
+   reports and kept acks.
+
+5. Check a source end to end: `sentry-relay test my-app` pushes a test event the
    way an app does; it shows up in the source's Sentry project after the next round.
 
-5. Give each app its address (public; one line, `<source>:<base58>`):
+6. Give each app its address (public; one line, `<source>:<base58>`):
 
    ```sh
    sentry-relay address /etc/sentry-relay/relay.key my-app
