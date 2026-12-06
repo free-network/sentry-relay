@@ -93,8 +93,8 @@ use sentry_relay::event::App;
 
 struct MyNode(/* your WebApi wrapper */);
 impl Node for MyNode {
+    // GET; used once, to resolve the relay's pointer.
     async fn get_state(&self, id: ContractInstanceId) -> Result<Vec<u8>, String> { /* GET */ }
-    async fn update(&self, key: ContractKey, delta: Vec<u8>) -> Result<(), String> { /* UPDATE */ }
 }
 
 let address = sentry_relay::Address::parse(ADDRESS)?;         // build-time constant
@@ -105,7 +105,9 @@ browser::install(address, Rc::new(MyNode(..)), Options {
 browser::set_enabled(user_opted_in);                          // nothing is sent while off
 ```
 
-Install after any framework that sets a panic hook has started. Errors your app handles
+Reports are sealed and sent synchronously, from a plain-JS WebSocket of their own,
+so a panic still gets out after wasm aborts. Install after any framework that sets a
+panic hook has started. Errors your app handles
 itself are not seen; send those with `browser::report(Exception { .. })`. Ask users
 before sending reports: the relay operator reads them.
 

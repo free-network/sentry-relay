@@ -35,11 +35,13 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 wasm-bindgen = { version = "0.2.118", optional = true }
 wasm-bindgen-futures = { version = "0.4.68", optional = true }
 js-sys = { version = "0.3.95", optional = true }
-web-sys = { version = "0.3.95", features = ["console", "ErrorEvent", "EventTarget", "PromiseRejectionEvent", "Window"], optional = true }
+web-sys = { version = "0.3.95", features = ["console", "ErrorEvent", "EventTarget", "Location", "PromiseRejectionEvent", "Window"], optional = true }
+# The node's wire format (freenet-stdlib's browser client sends bincode 1).
+bincode = { version = "1", optional = true }
 
 [features]
 default = []
-browser = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:web-sys"]
+browser = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:web-sys", "dep:bincode"]
 relay = ["dep:anyhow", "dep:clap", "dep:reqwest", "dep:tokio", "dep:tokio-tungstenite", "dep:tracing", "dep:tracing-subscriber", "freenet-stdlib/net"]
 
 [[bin]]

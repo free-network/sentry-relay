@@ -25,7 +25,7 @@ while IFS= read -r -d '' wasm; do
     echo "error: $wasm has no DWARF; build it with debug symbols" >&2
     exit 1
   fi
-  id="$(sentry wasm-split "$wasm" --debug-out "$work/$name.debug.wasm" --strip --quiet)"
+  id="$(sentry wasm-split "$wasm" --debug-out "$work/$name.debug.wasm" --strip | tail -n1)"
   echo "$name: build id $id" >&2
 done < <(find "$dir" -name '*.wasm' -print0)
 
