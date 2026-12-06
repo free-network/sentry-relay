@@ -1,0 +1,28 @@
+[package]
+name = "sentry-relay-inbox"
+description = "Freenet contract: an inbox of sealed reports that only its relay can clear"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+freenet-stdlib = { workspace = true, features = ["contract"] }
+blake3.workspace = true
+ciborium.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+
+[dev-dependencies]
+ed25519-dalek = { workspace = true, features = ["rand_core"] }
+
+[features]
+default = ["freenet-main-contract"]
+# Exports the contract entry points; only wanted when building the wasm.
+freenet-main-contract = []
+# The committed wasm and key helpers, for the relay and clients (native or wasm).
+publisher = []

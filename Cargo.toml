@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["inbox-contract", "sentry-relay"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/free-network/sentry-relay"
+
+[workspace.dependencies]
+sentry-relay-inbox = { path = "inbox-contract", default-features = false }
+# 0.12.x: the line current freenet-core links. An app must hold exactly one stdlib
+# version (they clash on exported symbols such as `__frnt_set_id`).
+freenet-stdlib = { version = "0.12.2", default-features = false }
+freenet-migrate = { version = "0.8", default-features = false }
+blake3 = "1.8"
+ciborium = "0.2"
+ed25519-dalek = { version = "2.2", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+
+# The prebuilt std rlibs carry DWARF even in release; nodes reject contracts with
+# .debug_* sections on PUT.
+[profile.release]
+strip = "debuginfo"
