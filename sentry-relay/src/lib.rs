@@ -8,10 +8,15 @@
 //! reports, forwards the envelopes of the DSNs it allows to Sentry and acks them,
 //! which removes them from the inbox.
 //!
-//! The app knows one public [`Address`]: the relay's Ed25519 key and its X-Wing
-//! public key. The inbox's code hash comes from the relay's pointer contract
-//! (freenet-migrate's frozen pointer, `app_id` [`APP_ID`]), so the relay can move
-//! to a new inbox contract without rebuilding its apps.
+//! One relay serves many **sources** (apps), each with its own inbox and its own
+//! Sentry DSN, which only the relay knows: apps send envelopes without a DSN and
+//! the relay routes each source's reports to that source's DSN.
+//!
+//! An app knows one public [`Address`]: its source name, the relay's Ed25519 key
+//! and its X-Wing public key. The inbox's code hash comes from the source's
+//! pointer contract (freenet-migrate's frozen pointer, `app_id`
+//! `sentry-relay.<source>`), so the relay can move to a new inbox contract
+//! without rebuilding its apps.
 //!
 //! Client side, per report: [`event_envelope`] → [`Address::push`] → an UPDATE of
 //! the [`Address::inbox_key`] resolved from the pointer at [`Address::pointer_id`].
@@ -25,8 +30,13 @@ use serde_bytes::ByteBuf;
 
 pub use sentry_relay_inbox::{self as inbox, Inbox, MAX_REPORT_LEN};
 
-/// The pointer contract's `app_id`: one per relay key.
-pub const APP_ID: &[u8] = b"sentry-relay.inbox";
+/// Prefix of a source's pointer `app_id`.
+pub const APP_ID_PREFIX: &str = "sentry-relay.";
+
+/// The `app_id` of `source`'s pointer.
+pub fn app_id(source: &str) -> Vec<u8> {
+    format!("{APP_ID_PREFIX}{source}").into_bytes()
+}
 
 type Kem = hpke::kem::XWing;
 type Kdf = hpke::kdf::HkdfSha256;
@@ -37,17 +47,23 @@ pub const ENCAPPED_LEN: usize = 1120;
 const KEM_PK_LEN: usize = 1216;
 const HPKE_INFO: &[u8] = b"sentry-relay/report-v1";
 
-/// What an app needs to report through a relay. Its text form is base58 of the
-/// relay's Ed25519 key (32 bytes) followed by its X-Wing public key (1216 bytes).
+/// What an app needs to report through a relay. Its text form is
+/// `<source>:<base58>`, the base58 of the relay's Ed25519 key (32 bytes) followed
+/// by its X-Wing public key (1216 bytes).
 #[derive(Clone)]
 pub struct Address {
+    pub source: String,
     pub relay: VerifyingKey,
     kem: <Kem as hpke::Kem>::PublicKey,
 }
 
 impl Address {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let bytes = bs58::decode(text.trim())
+        let (source, keys) = text.trim().split_once(':').ok_or("relay address has no source")?;
+        if !inbox::valid_source(source) {
+            return Err(format!("invalid source name {source:?}"));
+        }
+        let bytes = bs58::decode(keys)
             .into_vec()
             .map_err(|e| format!("relay address is not base58: {e}"))?;
         if bytes.len() != 32 + KEM_PK_LEN {
@@ -61,18 +77,22 @@ impl Address {
             .map_err(|e| format!("relay key: {e}"))?;
         let kem = <Kem as hpke::Kem>::PublicKey::from_bytes(&bytes[32..])
             .map_err(|e| format!("relay X-Wing key: {e:?}"))?;
-        Ok(Self { relay, kem })
+        Ok(Self {
+            source: source.to_owned(),
+            relay,
+            kem,
+        })
     }
 
     pub fn encode(&self) -> String {
         let mut bytes = self.relay.as_bytes().to_vec();
         bytes.extend_from_slice(&self.kem.to_bytes());
-        bs58::encode(bytes).into_string()
+        format!("{}:{}", self.source, bs58::encode(bytes).into_string())
     }
 
-    /// The relay's pointer contract, whose state names the inbox's code hash.
+    /// The source's pointer contract, whose state names the inbox's code hash.
     pub fn pointer_id(&self) -> ContractInstanceId {
-        pointer_contract_id(&self.relay, APP_ID).expect("APP_ID is a valid app id")
+        pointer_contract_id(&self.relay, &app_id(&self.source)).expect("a valid source is a valid app id")
     }
 
     /// The inbox, from the state at [`Self::pointer_id`], verified against the
@@ -80,7 +100,7 @@ impl Address {
     /// inbox the relay retired) until an honest answer arrives.
     pub fn inbox_key(&self, pointer_state: &[u8]) -> Result<ContractKey, String> {
         let mut resolver =
-            PointerResolver::new(&self.relay, APP_ID, PointerFloor::never_resolved())
+            PointerResolver::new(&self.relay, &app_id(&self.source), PointerFloor::never_resolved())
                 .map_err(|e| format!("relay pointer: {e}"))?;
         let Step::Get(id) = resolver.next_action() else {
             return Err("relay pointer resolver finished before fetching".into());
@@ -90,7 +110,7 @@ impl Address {
         }
         match resolver.take_outcome() {
             Some(Ok(PointerOutcome::Resolved(r) | PointerOutcome::Unchanged(r))) => Ok(
-                inbox::contract_key(&self.relay, &CodeHash::new(r.code_hash())),
+                inbox::contract_key(&self.relay, &self.source, &CodeHash::new(r.code_hash())),
             ),
             Some(Ok(other)) => Err(format!("relay pointer did not resolve: {other:?}")),
             Some(Err(e)) => Err(format!("relay pointer: {e}")),
@@ -131,7 +151,7 @@ impl Address {
     }
 
     fn info(&self) -> Vec<u8> {
-        [HPKE_INFO, self.relay.as_bytes()].concat()
+        [HPKE_INFO, &inbox::params(&self.relay, &self.source)].concat()
     }
 }
 
@@ -142,12 +162,13 @@ pub fn event_id() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// A Sentry envelope with one event. Sets the event's `event_id` when it has none.
-pub fn event_envelope(dsn: &str, mut event: serde_json::Value) -> Vec<u8> {
+/// A Sentry envelope with one event and no DSN (the relay sets its source's).
+/// Sets the event's `event_id` when it has none.
+pub fn event_envelope(mut event: serde_json::Value) -> Vec<u8> {
     if event.get("event_id").is_none() {
         event["event_id"] = event_id().into();
     }
-    let header = serde_json::json!({ "event_id": event["event_id"], "dsn": dsn });
+    let header = serde_json::json!({ "event_id": event["event_id"] });
     let payload = serde_json::to_vec(&event).expect("JSON");
     let mut out = serde_json::to_vec(&header).expect("JSON");
     out.push(b'\n');
@@ -161,12 +182,6 @@ pub fn event_envelope(dsn: &str, mut event: serde_json::Value) -> Vec<u8> {
     out
 }
 
-/// The `dsn` in an envelope's header.
-pub fn envelope_dsn(envelope: &[u8]) -> Option<String> {
-    let header = envelope.split(|b| *b == b'\n').next()?;
-    let v: serde_json::Value = serde_json::from_slice(header).ok()?;
-    Some(v.get("dsn")?.as_str()?.to_owned())
-}
 
 /// The relay's side: keys from one secret seed, and opening reports.
 #[cfg(feature = "relay")]
@@ -194,15 +209,17 @@ pub mod relay {
             }
         }
 
-        pub fn address(&self) -> Address {
+        pub fn address(&self, source: &str) -> Address {
+            assert!(inbox::valid_source(source), "invalid source name {source:?}");
             Address {
+                source: source.to_owned(),
                 relay: self.signing.verifying_key(),
                 kem: self.kem_public.clone(),
             }
         }
 
-        /// The envelope inside a sealed report.
-        pub fn open(&self, report: &[u8]) -> Result<Vec<u8>, String> {
+        /// The envelope inside a report sealed for `source`.
+        pub fn open(&self, source: &str, report: &[u8]) -> Result<Vec<u8>, String> {
             if report.len() < ENCAPPED_LEN {
                 return Err(format!("report of {} bytes is too short", report.len()));
             }
@@ -213,12 +230,23 @@ pub mod relay {
                 &hpke::OpModeR::Base,
                 &self.kem_secret,
                 &enc,
-                &self.address().info(),
+                &self.address(source).info(),
                 ct,
                 &[],
             )
             .map_err(|e| format!("opening: {e:?}"))
         }
+    }
+
+    /// `envelope` with its header's `dsn` set to `dsn`.
+    pub fn with_dsn(envelope: &[u8], dsn: &str) -> Result<Vec<u8>, String> {
+        let end = envelope.iter().position(|b| *b == b'\n').unwrap_or(envelope.len());
+        let mut header: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&envelope[..end]).map_err(|e| format!("envelope header: {e}"))?;
+        header.insert("dsn".into(), dsn.into());
+        let mut out = serde_json::to_vec(&header).expect("JSON");
+        out.extend_from_slice(&envelope[end..]);
+        Ok(out)
     }
 
     /// Where Sentry takes envelopes for `dsn` (`https://key@host/project`).
@@ -239,13 +267,19 @@ pub mod relay {
         #[test]
         fn seal_open_round_trip() {
             let key = RelayKey::from_seed(&[7; 32]);
-            let addr = Address::parse(&key.address().encode()).unwrap();
-            let env = event_envelope("https://k@o1.ingest.sentry.io/42", serde_json::json!({"message": "hi"}));
+            let addr = Address::parse(&key.address("app").encode()).unwrap();
+            assert_eq!(addr.source, "app");
+            let env = event_envelope(serde_json::json!({"message": "hi"}));
             let report = addr.seal(&env).unwrap();
-            assert_eq!(key.open(&report).unwrap(), env);
-            assert_eq!(envelope_dsn(&env).unwrap(), "https://k@o1.ingest.sentry.io/42");
-            // Another relay cannot open it.
-            assert!(RelayKey::from_seed(&[8; 32]).open(&report).is_err());
+            assert_eq!(key.open("app", &report).unwrap(), env);
+            // Not as another source's report, nor by another relay.
+            assert!(key.open("other", &report).is_err());
+            assert!(RelayKey::from_seed(&[8; 32]).open("app", &report).is_err());
+            let routed = with_dsn(&env, "https://k@o1.ingest.sentry.io/42").unwrap();
+            let header: serde_json::Value =
+                serde_json::from_slice(routed.split(|b| *b == b'\n').next().unwrap()).unwrap();
+            assert_eq!(header["dsn"], "https://k@o1.ingest.sentry.io/42");
+            assert!(routed.ends_with(&env[env.iter().position(|b| *b == b'\n').unwrap()..]));
             // Two seals of one envelope share nothing (fresh ephemeral keys).
             assert_ne!(addr.seal(&env).unwrap()[..ENCAPPED_LEN], report[..ENCAPPED_LEN]);
         }

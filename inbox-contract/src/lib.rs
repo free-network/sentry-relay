@@ -1,7 +1,9 @@
 //! An inbox of sealed reports on Freenet. Anyone may drop a report in; only the
 //! relay, whose Ed25519 key is the contract's parameters, can take reports out.
 //!
-//! * **Params**: the relay's Ed25519 verifying key, 32 bytes.
+//! * **Params**: the relay's Ed25519 verifying key (32 bytes), then the source's
+//!   name (1..=[`MAX_SOURCE_LEN`] bytes of `a-z 0-9 . - _`). One relay serves many
+//!   sources, each with its own inbox.
 //! * **State** and **delta**: the same CBOR [`Inbox`]: sealed reports (opaque to
 //!   the contract, 1..=[`MAX_REPORT_LEN`] bytes, identified by their BLAKE3 hash)
 //!   and the relay's signed [`Ack`]s. A push is an `Inbox` with only reports, an
@@ -31,6 +33,8 @@ pub const MAX_REPORTS: usize = 32;
 pub const MAX_ACKS: usize = 8;
 /// Most report ids in one ack.
 pub const MAX_ACK_IDS: usize = 4 * MAX_REPORTS;
+/// Longest source name.
+pub const MAX_SOURCE_LEN: usize = 48;
 /// Domain separation of ack signatures.
 pub const ACK_SIGNING_DOMAIN: &[u8] = b"sentry-relay/ack-v1";
 
@@ -51,11 +55,12 @@ pub struct Ack {
 }
 
 impl Ack {
-    /// The signed message: domain, relay key, `seq` (big-endian), the ids.
-    pub fn message(relay: &VerifyingKey, seq: u64, ids: &[ByteBuf]) -> Vec<u8> {
-        let mut m = Vec::with_capacity(ACK_SIGNING_DOMAIN.len() + 40 + 32 * ids.len());
+    /// The signed message: domain, the inbox's params (so an ack for one source's
+    /// inbox is no ack in another's), `seq` (big-endian), the ids.
+    pub fn message(params: &[u8], seq: u64, ids: &[ByteBuf]) -> Vec<u8> {
+        let mut m = Vec::with_capacity(ACK_SIGNING_DOMAIN.len() + params.len() + 8 + 32 * ids.len());
         m.extend_from_slice(ACK_SIGNING_DOMAIN);
-        m.extend_from_slice(relay.as_bytes());
+        m.extend_from_slice(params);
         m.extend_from_slice(&seq.to_be_bytes());
         for id in ids {
             m.extend_from_slice(id);
@@ -63,7 +68,7 @@ impl Ack {
         m
     }
 
-    pub fn verify(&self, relay: &VerifyingKey) -> Result<(), String> {
+    pub fn verify(&self, p: &Params) -> Result<(), String> {
         if self.ids.len() > MAX_ACK_IDS {
             return Err(format!("ack lists {} ids, at most {MAX_ACK_IDS}", self.ids.len()));
         }
@@ -71,16 +76,16 @@ impl Ack {
             return Err("ack id is not 32 bytes".into());
         }
         let sig = Signature::from_slice(&self.sig).map_err(|e| format!("ack signature: {e}"))?;
-        relay
-            .verify(&Self::message(relay, self.seq, &self.ids), &sig)
+        p.relay
+            .verify(&Self::message(p.raw, self.seq, &self.ids), &sig)
             .map_err(|_| format!("ack {} is not signed by the relay", self.seq))
     }
 
     #[cfg(feature = "publisher")]
-    pub fn sign(relay: &ed25519_dalek::SigningKey, seq: u64, ids: Vec<Id>) -> Self {
+    pub fn sign(relay: &ed25519_dalek::SigningKey, source: &str, seq: u64, ids: Vec<Id>) -> Self {
         use ed25519_dalek::Signer;
         let ids: Vec<ByteBuf> = ids.into_iter().map(|id| ByteBuf::from(id.to_vec())).collect();
-        let sig = relay.sign(&Self::message(&relay.verifying_key(), seq, &ids));
+        let sig = relay.sign(&Self::message(&params(&relay.verifying_key(), source), seq, &ids));
         Self {
             seq,
             ids,
@@ -115,11 +120,40 @@ fn invalid_update(e: impl ToString) -> ContractError {
     }
 }
 
-pub fn relay_key(params: &[u8]) -> Result<VerifyingKey, String> {
-    let bytes: &[u8; 32] = params
-        .try_into()
-        .map_err(|_| format!("params must be a 32-byte Ed25519 key, got {} bytes", params.len()))?;
-    VerifyingKey::from_bytes(bytes).map_err(|e| format!("params: {e}"))
+/// Is `source` a valid source name?
+pub fn valid_source(source: &str) -> bool {
+    (1..=MAX_SOURCE_LEN).contains(&source.len())
+        && source
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// The params of `source`'s inbox at `relay`. Panics on an invalid source name.
+pub fn params(relay: &VerifyingKey, source: &str) -> Vec<u8> {
+    assert!(valid_source(source), "invalid source name {source:?}");
+    [relay.as_bytes(), source.as_bytes()].concat()
+}
+
+/// Parsed params.
+pub struct Params<'a> {
+    pub relay: VerifyingKey,
+    pub source: &'a str,
+    pub raw: &'a [u8],
+}
+
+impl<'a> Params<'a> {
+    pub fn parse(raw: &'a [u8]) -> Result<Self, String> {
+        if raw.len() < 33 {
+            return Err(format!("params of {} bytes: a 32-byte key and a source name", raw.len()));
+        }
+        let relay = VerifyingKey::from_bytes(raw[..32].try_into().expect("32 bytes"))
+            .map_err(|e| format!("params: {e}"))?;
+        let source = std::str::from_utf8(&raw[32..])
+            .ok()
+            .filter(|s| valid_source(s))
+            .ok_or("params: invalid source name")?;
+        Ok(Self { relay, source, raw })
+    }
 }
 
 impl Inbox {
@@ -137,13 +171,13 @@ impl Inbox {
     }
 
     /// Checks every report's size and every ack's signature.
-    pub fn verify(&self, relay: &VerifyingKey) -> Result<(), String> {
+    pub fn verify(&self, p: &Params) -> Result<(), String> {
         for r in &self.reports {
             if r.is_empty() || r.len() > MAX_REPORT_LEN {
                 return Err(format!("report of {} bytes, 1..={MAX_REPORT_LEN} allowed", r.len()));
             }
         }
-        self.acks.iter().try_for_each(|a| a.verify(relay))
+        self.acks.iter().try_for_each(|a| a.verify(p))
     }
 
     /// The canonical form of this set of reports and acks (see the crate docs).
@@ -213,7 +247,7 @@ impl ContractInterface for InboxContract {
         state: State<'static>,
         _related: RelatedContracts<'static>,
     ) -> Result<ValidateResult, ContractError> {
-        let relay = relay_key(parameters.as_ref()).map_err(other)?;
+        let relay = Params::parse(parameters.as_ref()).map_err(other)?;
         let inbox = Inbox::decode(state.as_ref()).map_err(other)?;
         if inbox.verify(&relay).is_err() || inbox.clone().normalize() != inbox {
             return Ok(ValidateResult::Invalid);
@@ -226,7 +260,7 @@ impl ContractInterface for InboxContract {
         state: State<'static>,
         data: Vec<UpdateData<'static>>,
     ) -> Result<UpdateModification<'static>, ContractError> {
-        let relay = relay_key(parameters.as_ref()).map_err(other)?;
+        let relay = Params::parse(parameters.as_ref()).map_err(other)?;
         let mut merged = Inbox::decode(state.as_ref()).map_err(other)?;
         for update in data {
             let incoming: Vec<&[u8]> = match &update {
@@ -283,11 +317,11 @@ mod publisher {
         CodeHash::from_code(CONTRACT_WASM)
     }
 
-    /// The inbox of `relay` under the contract with `code_hash`.
-    pub fn contract_key(relay: &VerifyingKey, code_hash: &CodeHash) -> ContractKey {
+    /// `source`'s inbox at `relay` under the contract with `code_hash`.
+    pub fn contract_key(relay: &VerifyingKey, source: &str, code_hash: &CodeHash) -> ContractKey {
         let mut h = blake3::Hasher::new();
         h.update(&code_hash[..]);
-        h.update(relay.as_bytes());
+        h.update(&params(relay, source));
         ContractKey::from_id_and_code(ContractInstanceId::new(*h.finalize().as_bytes()), *code_hash)
     }
 }

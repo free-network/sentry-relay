@@ -7,7 +7,7 @@ fn key(n: u8) -> SigningKey {
 
 fn ack(k: &SigningKey, seq: u64, reports: &[&[u8]]) -> Ack {
     let ids: Vec<ByteBuf> = reports.iter().map(|r| ByteBuf::from(report_id(r).to_vec())).collect();
-    let sig = k.sign(&Ack::message(&k.verifying_key(), seq, &ids));
+    let sig = k.sign(&Ack::message(&params(&k.verifying_key(), "app"), seq, &ids));
     Ack { seq, ids, sig: ByteBuf::from(sig.to_bytes().to_vec()) }
 }
 
@@ -17,7 +17,7 @@ fn push(reports: &[&[u8]]) -> Inbox {
 
 fn update(k: &SigningKey, state: &Inbox, delta: &Inbox) -> Result<Inbox, ContractError> {
     let m = InboxContract::update_state(
-        Parameters::from(k.verifying_key().as_bytes().to_vec()),
+        Parameters::from(params(&k.verifying_key(), "app")),
         State::from(state.encode()),
         vec![UpdateData::Delta(StateDelta::from(delta.encode()))],
     )?;
@@ -70,7 +70,7 @@ fn caps_hold_and_merge_commutes() {
 #[test]
 fn delta_fills_the_gap_and_validates() {
     let k = key(1);
-    let params = Parameters::from(k.verifying_key().as_bytes().to_vec());
+    let params = Parameters::from(super::params(&k.verifying_key(), "app"));
     let full = update(&k, &Inbox::default(), &push(&[b"a", b"b"])).unwrap();
     let partial = update(&k, &Inbox::default(), &push(&[b"a"])).unwrap();
     let delta = full.delta(&partial.summary());
@@ -81,4 +81,22 @@ fn delta_fills_the_gap_and_validates() {
     let unsorted = Inbox { reports: full.reports.iter().rev().cloned().collect(), acks: vec![] };
     let v = InboxContract::validate_state(params, State::from(unsorted.encode()), RelatedContracts::default()).unwrap();
     assert!(matches!(v, ValidateResult::Invalid));
+}
+
+#[test]
+fn ack_for_another_source_is_refused() {
+    let k = key(1);
+    let s = update(&k, &Inbox::default(), &push(&[b"a"])).unwrap();
+    let ids = vec![ByteBuf::from(report_id(b"a").to_vec())];
+    let sig = k.sign(&Ack::message(&params(&k.verifying_key(), "other"), 1, &ids));
+    let a = Ack { seq: 1, ids, sig: ByteBuf::from(sig.to_bytes().to_vec()) };
+    assert!(update(&k, &s, &Inbox { reports: vec![], acks: vec![a] }).is_err());
+}
+
+#[test]
+fn source_names() {
+    assert!(valid_source("clover-search"));
+    assert!(!valid_source(""));
+    assert!(!valid_source("Upper"));
+    assert!(!valid_source(&"a".repeat(MAX_SOURCE_LEN + 1)));
 }

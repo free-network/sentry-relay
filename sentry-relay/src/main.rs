@@ -1,6 +1,5 @@
 //! `sentry-relay`: keys, deployment and the daemon that forwards reports to Sentry.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,8 +10,8 @@ use ed25519_dalek::Signer;
 use freenet_migrate::pointer::{PointerRecord, pointer_params, pointer_signing_message};
 use freenet_stdlib::client_api::{ClientRequest, ContractRequest, ContractResponse, HostResponse, WebApi};
 use freenet_stdlib::prelude::*;
-use sentry_relay::relay::{RelayKey, envelope_url};
-use sentry_relay::{APP_ID, Inbox, envelope_dsn, inbox};
+use sentry_relay::relay::{RelayKey, envelope_url, with_dsn};
+use sentry_relay::{Inbox, app_id, inbox};
 
 /// The frozen canonical pointer contract (freenet-migrate, LGPL-3.0-only).
 const POINTER_WASM: &[u8] = include_bytes!("../../vendor/pointer-v1.wasm");
@@ -25,6 +24,26 @@ struct Cli {
     command: Command,
 }
 
+/// A source and the DSN its reports go to: `name=dsn`.
+#[derive(Clone)]
+struct Source {
+    name: String,
+    dsn: String,
+}
+
+fn parse_source(s: &str) -> Result<Source, String> {
+    let (name, dsn) = s.split_once('=').ok_or("expected <name>=<dsn>")?;
+    let (name, dsn) = (name.trim(), dsn.trim());
+    if !inbox::valid_source(name) {
+        return Err(format!(
+            "source name {name:?}: 1..={} bytes of a-z 0-9 . - _",
+            inbox::MAX_SOURCE_LEN
+        ));
+    }
+    envelope_url(dsn)?;
+    Ok(Source { name: name.into(), dsn: dsn.into() })
+}
+
 #[derive(clap::Args)]
 struct Common {
     /// The relay's secret seed (from `keygen`).
@@ -33,24 +52,35 @@ struct Common {
     /// WebSocket API of the Freenet node.
     #[arg(long, env = "SENTRY_RELAY_NODE", default_value = DEFAULT_NODE)]
     node: String,
+    /// The sources, `name=dsn`: each gets an inbox, and its reports go to its DSN.
+    /// Repeat the flag, or separate them with commas in the variable.
+    #[arg(long = "source", env = "SENTRY_RELAY_SOURCES", value_delimiter = ',', value_parser = parse_source, required = true)]
+    sources: Vec<Source>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Write a new secret seed (refuses to overwrite) and print the relay address.
+    /// Print the committed inbox wasm's code hash.
+    CodeHash,
+    /// Write a new secret seed (refuses to overwrite).
     Keygen { key: PathBuf },
-    /// Print the relay address apps are built with.
-    Address { key: PathBuf },
-    /// PUT the inbox contract and point the relay's pointer at it.
+    /// Print the address a source's app is built with.
+    Address { key: PathBuf, source: String },
+    /// PUT every source's inbox contract and point its pointer at it.
     Deploy(Common),
-    /// Forward reports from the inbox to Sentry, and ack them.
+    /// Send a test event as `source`'s app would: resolve its pointer, seal, push.
+    Test {
+        #[arg(long, env = "SENTRY_RELAY_KEY")]
+        key: PathBuf,
+        #[arg(long, env = "SENTRY_RELAY_NODE", default_value = DEFAULT_NODE)]
+        node: String,
+        source: String,
+    },
+    /// Forward reports from every source's inbox to its DSN, and ack them.
     Run {
         #[command(flatten)]
         common: Common,
-        /// DSNs whose envelopes are forwarded (comma-separated); any other is dropped.
-        #[arg(long, env = "SENTRY_RELAY_ALLOW_DSN", value_delimiter = ',', required = true)]
-        allow_dsn: Vec<String>,
-        /// Seconds between reads of the inbox.
+        /// Seconds between reads of the inboxes.
         #[arg(long, env = "SENTRY_RELAY_INTERVAL", default_value_t = 30)]
         interval: u64,
     },
@@ -76,7 +106,7 @@ fn keygen(path: &Path) -> Result<()> {
     opts.open(path)
         .with_context(|| format!("creating {}", path.display()))?
         .write_all(&seed)?;
-    println!("{}", RelayKey::from_seed(&seed).address().encode());
+    eprintln!("wrote {}; `sentry-relay address` prints a source's address", path.display());
     Ok(())
 }
 
@@ -132,27 +162,75 @@ async fn put(api: &mut WebApi, code: &[u8], params: Vec<u8>, state: Vec<u8>) -> 
     Ok(key)
 }
 
+async fn test(key: &Path, node: &str, source: &str) -> Result<()> {
+    if !inbox::valid_source(source) {
+        bail!("invalid source name {source:?}");
+    }
+    let address = read_key(key)?.address(source);
+    let mut api = connect(node).await?;
+    let pointer = address.pointer_id();
+    let req = ClientRequest::ContractOp(ContractRequest::Get {
+        key: pointer,
+        return_contract_code: false,
+        subscribe: false,
+        blocking_subscribe: false,
+    });
+    let state = call(&mut api, &format!("GET {pointer}"), req, |r| match r {
+        HostResponse::ContractResponse(ContractResponse::GetResponse { key, state, .. }) if *key.id() == pointer => {
+            Some(Ok(state.to_vec()))
+        }
+        HostResponse::ContractResponse(ContractResponse::NotFound { instance_id }) if instance_id == pointer => {
+            Some(Err(anyhow!("pointer {pointer} not found; run `sentry-relay deploy`")))
+        }
+        _ => None,
+    })
+    .await??;
+    let inbox_key = address.inbox_key(&state).map_err(|e| anyhow!(e))?;
+    let message = format!("sentry-relay test event {}", now_ms() / 1000);
+    let envelope = sentry_relay::event_envelope(serde_json::json!({
+        "level": "error",
+        "platform": "other",
+        "timestamp": now_ms() as f64 / 1000.0,
+        "exception": { "values": [{ "type": "SentryRelayTest", "value": message }] },
+    }));
+    let delta = address.push(&envelope).map_err(|e| anyhow!(e))?;
+    let id = *inbox_key.id();
+    let req = ClientRequest::ContractOp(ContractRequest::Update {
+        key: inbox_key,
+        data: UpdateData::Delta(StateDelta::from(delta)),
+    });
+    call(&mut api, &format!("UPDATE {id}"), req, |r| match r {
+        HostResponse::ContractResponse(ContractResponse::UpdateResponse { key, .. }) if *key.id() == id => Some(()),
+        _ => None,
+    })
+    .await?;
+    println!("pushed \"{message}\" to {id}");
+    Ok(())
+}
+
 async fn deploy(c: &Common) -> Result<()> {
     let key = read_key(&c.key)?;
     let vk = key.signing.verifying_key();
     let mut api = connect(&c.node).await?;
-    let inbox_key = put(&mut api, inbox::CONTRACT_WASM, vk.as_bytes().to_vec(), Inbox::default().encode()).await?;
-    println!("inbox   {}", inbox_key.id());
     // Seconds since 1970: increases with every deploy, fits u32 until 2106.
     let version = (now_ms() / 1000) as u32;
     let code_hash = *inbox::code_hash();
-    let params = pointer_params(&vk, APP_ID).map_err(|e| anyhow!("pointer params: {e}"))?;
-    let signature = key.signing.sign(&pointer_signing_message(&params, version, &code_hash)).to_bytes();
-    let record = PointerRecord { version, code_hash, signature };
-    let pointer = put(&mut api, POINTER_WASM, params, record.encode().to_vec()).await?;
-    println!("pointer {} (version {version})", pointer.id());
+    for source in &c.sources {
+        let params = inbox::params(&vk, &source.name);
+        let inbox_key = put(&mut api, inbox::CONTRACT_WASM, params, Inbox::default().encode()).await?;
+        let params = pointer_params(&vk, &app_id(&source.name)).map_err(|e| anyhow!("pointer params: {e}"))?;
+        let signature = key.signing.sign(&pointer_signing_message(&params, version, &code_hash)).to_bytes();
+        let record = PointerRecord { version, code_hash, signature };
+        let pointer = put(&mut api, POINTER_WASM, params, record.encode().to_vec()).await?;
+        println!("{}: inbox {}, pointer {} (version {version})", source.name, inbox_key.id(), pointer.id());
+    }
     Ok(())
 }
 
 struct Relay {
     key: RelayKey,
-    inbox: ContractKey,
-    allow: HashSet<String>,
+    /// Each source with its inbox.
+    sources: Vec<(Source, ContractKey)>,
     http: reqwest::Client,
     last_seq: u64,
 }
@@ -165,25 +243,15 @@ enum Forward {
 }
 
 impl Relay {
-    async fn forward(&self, report: &[u8]) -> Forward {
-        let envelope = match self.key.open(report) {
+    async fn forward(&self, source: &Source, report: &[u8]) -> Forward {
+        let envelope = match self.key.open(&source.name, report).and_then(|e| with_dsn(&e, &source.dsn)) {
             Ok(e) => e,
             Err(e) => {
-                tracing::warn!("dropping a report: {e}");
+                tracing::warn!(source = source.name, "dropping a report: {e}");
                 return Forward::Done;
             }
         };
-        let Some(dsn) = envelope_dsn(&envelope).filter(|d| self.allow.contains(d)) else {
-            tracing::warn!("dropping an envelope for a DSN not allowed");
-            return Forward::Done;
-        };
-        let url = match envelope_url(&dsn) {
-            Ok(u) => u,
-            Err(e) => {
-                tracing::warn!("dropping an envelope: {e}");
-                return Forward::Done;
-            }
-        };
+        let url = envelope_url(&source.dsn).expect("checked when parsing the source");
         let sent = self
             .http
             .post(&url)
@@ -194,7 +262,7 @@ impl Relay {
         match sent {
             Ok(r) if r.status().is_success() => Forward::Done,
             Ok(r) if r.status().is_client_error() && r.status().as_u16() != 429 => {
-                tracing::warn!("Sentry refused an envelope: {}", r.status());
+                tracing::warn!(source = source.name, "Sentry refused an envelope: {}", r.status());
                 Forward::Done
             }
             Ok(r) => {
@@ -208,10 +276,23 @@ impl Relay {
         }
     }
 
-    /// Reads the inbox (subscribing, so the node keeps it fresh), forwards every
-    /// report and acks the handled ones. Returns how many were handled.
+    /// Reads every source's inbox, forwards and acks. Returns how many were handled.
     async fn round(&mut self, api: &mut WebApi) -> Result<usize> {
-        let id = *self.inbox.id();
+        let mut n = 0;
+        for i in 0..self.sources.len() {
+            let (source, inbox) = self.sources[i].clone();
+            n += self
+                .source_round(api, &source, inbox)
+                .await
+                .with_context(|| format!("source {}", source.name))?;
+        }
+        Ok(n)
+    }
+
+    /// Reads `source`'s inbox (subscribing, so the node keeps it fresh), forwards
+    /// every report and acks the handled ones.
+    async fn source_round(&mut self, api: &mut WebApi, source: &Source, inbox_key: ContractKey) -> Result<usize> {
+        let id = *inbox_key.id();
         let req = ClientRequest::ContractOp(ContractRequest::Get {
             key: id,
             return_contract_code: false,
@@ -233,7 +314,7 @@ impl Relay {
         let pending = Inbox::decode(&state).map_err(|e| anyhow!("inbox state: {e}"))?;
         let mut done = Vec::new();
         for report in &pending.reports {
-            if let Forward::Done = self.forward(report).await {
+            if let Forward::Done = self.forward(source, report).await {
                 done.push(inbox::report_id(report));
             }
         }
@@ -244,10 +325,10 @@ impl Relay {
         let n = done.len();
         let delta = Inbox {
             reports: vec![],
-            acks: vec![inbox::Ack::sign(&self.key.signing, self.last_seq, done)],
+            acks: vec![inbox::Ack::sign(&self.key.signing, &source.name, self.last_seq, done)],
         };
         let req = ClientRequest::ContractOp(ContractRequest::Update {
-            key: self.inbox,
+            key: inbox_key,
             data: UpdateData::Delta(StateDelta::from(delta.encode())),
         });
         call(api, &format!("UPDATE {id}"), req, |r| match r {
@@ -261,17 +342,28 @@ impl Relay {
     }
 }
 
-async fn run(c: &Common, allow: Vec<String>, interval: u64) -> Result<()> {
+async fn run(c: &Common, interval: u64) -> Result<()> {
     let key = read_key(&c.key)?;
     let vk = key.signing.verifying_key();
+    let mut names = std::collections::HashSet::new();
+    let sources = c
+        .sources
+        .iter()
+        .map(|s| {
+            if !names.insert(&s.name) {
+                bail!("source {} is given twice", s.name);
+            }
+            let inbox = inbox::contract_key(&vk, &s.name, &inbox::code_hash());
+            tracing::info!(source = s.name, inbox = %inbox.id(), "relaying");
+            Ok((s.clone(), inbox))
+        })
+        .collect::<Result<_>>()?;
     let mut relay = Relay {
-        inbox: inbox::contract_key(&vk, &inbox::code_hash()),
         key,
-        allow: allow.into_iter().map(|d| d.trim().to_owned()).collect(),
+        sources,
         http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?,
         last_seq: 0,
     };
-    tracing::info!(inbox = %relay.inbox.id(), "relaying");
     let mut api = None;
     loop {
         let result = async {
@@ -302,17 +394,20 @@ async fn main() -> Result<()> {
         )
         .init();
     match Cli::parse().command {
+        Command::CodeHash => {
+            println!("{}", inbox::code_hash().encode());
+            Ok(())
+        }
         Command::Keygen { key } => keygen(&key),
-        Command::Address { key } => {
-            println!("{}", read_key(&key)?.address().encode());
+        Command::Address { key, source } => {
+            if !inbox::valid_source(&source) {
+                bail!("invalid source name {source:?}");
+            }
+            println!("{}", read_key(&key)?.address(&source).encode());
             Ok(())
         }
         Command::Deploy(c) => deploy(&c).await,
-        Command::Run { common, allow_dsn, interval } => {
-            if allow_dsn.iter().all(|d| d.trim().is_empty()) {
-                bail!("--allow-dsn is empty");
-            }
-            run(&common, allow_dsn, interval).await
-        }
+        Command::Test { key, node, source } => test(&key, &node, &source).await,
+        Command::Run { common, interval } => run(&common, interval).await,
     }
 }
