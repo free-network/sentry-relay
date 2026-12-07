@@ -25,10 +25,12 @@
         sentry-relay = rustPlatform.buildRustPackage {
           pname = "sentry-relay";
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
-          # ponytail: builds only once sealed-inbox is a git dependency (Cargo.toml);
-          # the path dependency is outside this source.
           src = pkgs.lib.cleanSource ./.;
-          cargoLock.lockFile = ./Cargo.lock;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            # freenet-shared's sealed-inbox, pinned by rev in Cargo.toml.
+            allowBuiltinFetchGit = true;
+          };
           cargoBuildFlags = [ "-p" "sentry-relay" "--features" "relay" ];
           cargoTestFlags = [ "--workspace" "--features" "sentry-relay/relay" ];
           # The deploy step for symbolicated wasm frames (README "Readable wasm frames").

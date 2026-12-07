@@ -155,10 +155,8 @@ after stripping it is about as large as the optimized build, compressed.)
 
 ## Building
 
-sentry-relay depends on `../freenet-shared` by path for now (a git dependency once
-freenet-shared is pushed), so check out
-[freenet-shared](https://github.com/free-network/freenet-shared) next to this repo;
-until then `nix build` cannot see it. The inbox wasm is committed and rebuilt
+sentry-relay depends on [freenet-shared](https://github.com/free-network/freenet-shared)'s
+`sealed-inbox` by git rev. The inbox wasm is committed and rebuilt
 there (`sealed-inbox-contract/build-wasm.sh`); `sentry-relay code-hash` prints the
 one this build uses. After it changes, run `sentry-relay deploy` so the pointers
 move to the new inbox.

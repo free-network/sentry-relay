@@ -1885,6 +1885,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "sealed-inbox"
 version = "0.1.0"
+source = "git+https://github.com/free-network/freenet-shared?rev=a301027b1c46d78dc2bc180a9ef32e8df0180c87#a301027b1c46d78dc2bc180a9ef32e8df0180c87"
 dependencies = [
  "blake3",
  "bs58",
@@ -1902,6 +1903,7 @@ dependencies = [
 [[package]]
 name = "sealed-inbox-contract"
 version = "0.1.0"
+source = "git+https://github.com/free-network/freenet-shared?rev=a301027b1c46d78dc2bc180a9ef32e8df0180c87#a301027b1c46d78dc2bc180a9ef32e8df0180c87"
 dependencies = [
  "blake3",
  "ciborium",

@@ -10,9 +10,7 @@ repository = "https://github.com/free-network/sentry-relay"
 
 [workspace.dependencies]
 # The sealed inbox (contract, sealing, owner keys, node operations).
-# A path dependency for now; becomes a git rev dependency on
-# github.com/free-network/freenet-shared once that is pushed.
-sealed-inbox = { path = "../freenet-shared/sealed-inbox" }
+sealed-inbox = { git = "https://github.com/free-network/freenet-shared", rev = "a301027b1c46d78dc2bc180a9ef32e8df0180c87" }
 # 0.12.x: the line current freenet-core links. An app must hold exactly one stdlib
 # version (they clash on exported symbols such as `__frnt_set_id`).
 freenet-stdlib = { version = "0.12.2", default-features = false }
