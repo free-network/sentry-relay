@@ -17,7 +17,6 @@
     } // flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs { inherit system; overlays = [ (import rust-overlay) ]; };
-        # Pinned through flake.lock: the inbox wasm's code hash depends on it.
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {
           extensions = [ "rust-src" "clippy" "rustfmt" ];
           targets = [ "wasm32-unknown-unknown" ];
@@ -26,6 +25,8 @@
         sentry-relay = rustPlatform.buildRustPackage {
           pname = "sentry-relay";
           version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+          # ponytail: builds only once sealed-inbox is a git dependency (Cargo.toml);
+          # the path dependency is outside this source.
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "sentry-relay" "--features" "relay" ];

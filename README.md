@@ -13,14 +13,18 @@ app ── seal(envelope) ──► UPDATE inbox contract ──► relay daemon
                                                      ack (cleans up)
 ```
 
+The sealing, the inbox contract, the pointer and the relay's keys are
+freenet-shared's [sealed-inbox](https://github.com/free-network/freenet-shared#sealed-inbox)
+in namespace `sentry-relay`; this repo adds the Sentry parts.
+
 * **Sealed.** Each report is sealed to the relay with HPKE (RFC 9180) using the
   X-Wing KEM (X25519 + ML-KEM-768), HKDF-SHA256 and ChaCha20-Poly1305: a fresh
   ephemeral key per report, so the app holds no secret and only the relay's public
   keys are published. Inbox state is public; only the relay can read it.
-* **Inbox contract** (`inbox-contract/`). Params: the relay's Ed25519 key and a
-  source name. Anyone can push sealed reports (≤ 32 KiB, ≤ 32 held); only the
-  relay can remove them, with signed acks. Merging is a commutative set union, so
-  peers converge.
+* **Inbox contract** (`sealed-inbox-contract`). Params: the relay's Ed25519 key
+  and a source name. Anyone can push sealed reports (≤ 32 KiB, ≤ 32 held); only
+  the relay can remove them, with signed acks. Merging is a commutative set union,
+  so peers converge.
 * **Cleanup.** The relay acks every report it handled (forwarded, or refused for
   good). Acked reports are dropped everywhere the ack reaches; the 8 newest acks are
   kept so a lagging peer cannot resurrect them. A report that still comes back is
@@ -100,7 +104,7 @@ impl Node for MyNode {
     async fn get_state(&self, id: ContractInstanceId) -> Result<Vec<u8>, String> { /* GET */ }
 }
 
-let address = sentry_relay::Address::parse(ADDRESS)?;         // build-time constant
+let address = sentry_relay::address(ADDRESS)?;                // build-time constant
 browser::install(address, Rc::new(MyNode(..)), Options {
     app: App { release: "my-app@1.0".into(), environment: "production".into() },
     max_reports: 10,
@@ -117,7 +121,8 @@ before sending reports: the relay operator reads them.
 Without the feature (any target), the pieces are there to do it yourself:
 `event::exception_event` builds an event from an `Error.stack`,
 `event_envelope` wraps it, `Address::push` seals it into an inbox delta, and
-`Address::inbox_key` finds the inbox from the pointer at `Address::pointer_id`.
+`Address::inbox_key` finds the inbox from the pointer at `Address::pointer_id`
+(`Address` is `sealed_inbox::Address`, parsed with `sentry_relay::address`).
 
 ## Readable wasm frames
 
@@ -148,15 +153,18 @@ post-build = ["env", "SENTRY_ORG=my-org", "SENTRY_PROJECT=my-app-frontend", "sen
 (binaryen cannot process Rust's DWARF, so dx then ships the wasm without wasm-opt;
 after stripping it is about as large as the optimized build, compressed.)
 
-## Building the inbox wasm
+## Building
 
-`inbox-contract/sentry_relay_inbox.wasm` is committed and its BLAKE3 hash is the
-inbox's code hash. `inbox-contract/build-wasm.sh` rebuilds it reproducibly in the
-flake's toolchain (`--check` verifies the committed one). After changing it, run
-`sentry-relay deploy` so the pointers move to the new inbox.
+sentry-relay depends on `../freenet-shared` by path for now (a git dependency once
+freenet-shared is pushed), so check out
+[freenet-shared](https://github.com/free-network/freenet-shared) next to this repo;
+until then `nix build` cannot see it. The inbox wasm is committed and rebuilt
+there (`sealed-inbox-contract/build-wasm.sh`); `sentry-relay code-hash` prints the
+one this build uses. After it changes, run `sentry-relay deploy` so the pointers
+move to the new inbox.
 
 ## License
 
-MIT OR Apache-2.0. `vendor/pointer-v1.wasm` is freenet-migrate's canonical
-pointer contract (LGPL-3.0-only), shipped unmodified; see
-<https://github.com/freenet/freenet-migrate>.
+MIT OR Apache-2.0. The binary includes freenet-migrate's canonical pointer
+contract (LGPL-3.0-only, unmodified, vendored in freenet-shared's sealed-inbox);
+see <https://github.com/freenet/freenet-migrate>.

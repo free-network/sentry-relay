@@ -7,16 +7,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-sentry-relay-inbox = { workspace = true, features = ["publisher"] }
+sealed-inbox.workspace = true
 freenet-stdlib.workspace = true
-freenet-migrate.workspace = true
-blake3.workspace = true
-bs58 = "0.5"
-ed25519-dalek.workspace = true
 serde_json = "1"
-serde_bytes.workspace = true
-# HPKE (RFC 9180) with the X-Wing KEM: X25519 + ML-KEM-768.
-hpke = { version = "0.15.2", default-features = false, features = ["alloc", "getrandom", "mlkem", "x25519", "hkdfsha2", "chacha"] }
 getrandom = "0.4"
 
 # The relay daemon.
@@ -24,12 +17,11 @@ anyhow = { version = "1", optional = true }
 clap = { version = "4", features = ["derive", "env"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs"], optional = true }
-tokio-tungstenite = { version = "0.27", optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# Browser randomness for the ephemeral KEM keys and event ids.
+# Browser randomness for event ids.
 getrandom = { version = "0.4", features = ["wasm_js"] }
 # Feature `browser`: capture and deliver error reports from a web app.
 wasm-bindgen = { version = "0.2.118", optional = true }
@@ -42,7 +34,7 @@ bincode = { version = "1", optional = true }
 [features]
 default = []
 browser = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:web-sys", "dep:bincode"]
-relay = ["dep:anyhow", "dep:clap", "dep:reqwest", "dep:tokio", "dep:tokio-tungstenite", "dep:tracing", "dep:tracing-subscriber", "freenet-stdlib/net"]
+relay = ["dep:anyhow", "dep:clap", "dep:reqwest", "dep:tokio", "dep:tracing", "dep:tracing-subscriber", "sealed-inbox/node"]
 
 [[bin]]
 name = "sentry-relay"
